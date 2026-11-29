@@ -28,9 +28,9 @@ jobs:
       TF_IN_AUTOMATION: "true"
       TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
       TF_VAR_github_repository: ${{ github.repository }}
-      # Named here so that GitHub masks them wherever Terraform prints them.
+      TF_VAR_contact_email: ${{ secrets.OWNER_EMAIL }}
+      # Named here so that GitHub masks it wherever Terraform prints it.
       MASKED_NUMBER: ${{ secrets.GCP_PROJECT_NUMBER }}
-      MASKED_EMAIL: ${{ secrets.OWNER_EMAIL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
