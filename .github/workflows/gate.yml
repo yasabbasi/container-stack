@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: yasabbasi/task-agent
-          ref: 8d52e5486a7ed431ce0b798609078ec195b81362 # v1.0.0
+          ref: 59af116a2d4f5571a5db3c6fb8001c94749307f3 # v1.1.0
           path: task-agent
           persist-credentials: false
       # No cache: one saved after a pull request's code ran could reach these checks next time.
@@ -40,12 +40,16 @@ jobs:
           PR_BRANCH: ${{ github.event.pull_request.head.ref }}
           PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          MAIN: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
+        # The repo's own protected list is read from its default branch, never from the change.
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
             --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/files.txt"
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$GITHUB_REPOSITORY/contents/pyproject.toml?ref=$MAIN" > "$RUNNER_TEMP/main.toml"
           uv run --project task-agent --locked --no-dev task-agent pr-check \
-            --bot "yasabbasi-task-agent[bot]" --files "$RUNNER_TEMP/files.txt"
+            --bot "yasabbasi-task-agent[bot]" --files "$RUNNER_TEMP/files.txt" --config "$RUNNER_TEMP/main.toml"
 
       - name: check out the change
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
