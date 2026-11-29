@@ -10,13 +10,18 @@ authors = [
 requires-python = ">=3.14"
 dependencies = []
 
-# No package yet: the repo holds scripts, docs and tests.
-[tool.uv]
-package = false
+[project.scripts]
+container-stack = "container_stack.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
 
 # Settings task-agent reads. Agents may not change this file; gate enforces it.
+# protected: top-level paths only a person may change, on top of task-agent's own list.
 [tool.task-agent]
 agent_commands = []
+protected = ["terraform", "images", "compose.yaml"]
 
 [tool.ruff]
 line-length = 100
@@ -31,7 +36,7 @@ addopts = "-ra --strict-markers"
 
 [tool.mypy]
 strict = true
-files = ["tests"]
+files = ["src", "tests"]
 
 [tool.pymarkdown]
 plugins.line-length.enabled = false
