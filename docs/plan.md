@@ -22,6 +22,7 @@ Approving the plan as written accepts every recommendation in this table.
 | 5 | Who creates the budget and its alerts | The bootstrap script, as you | A budget belongs to the billing account. Giving Terraform's identity a billing-account role would widen the most powerful identity in the system for one resource. |
 | 6 | Claude Code's own sandbox inside the session container | Off. The container is the box | It can't start inside a locked-down container without loosening that container. Details in section 3. |
 | 7 | How easy a later change of model must be | Another Claude model is two one-line changes. Another provider, such as Gemini, is one new session image and one new entry in the proxy's table, with nothing else touched | Claude Code drives only Claude models, so another provider needs another agent program. The plan keeps everything that knows about Claude in two places. Details in section 3. Nothing for Gemini is built this round. |
+| 8 | How sessions reach Claude | Through Anthropic's API, decided on 2026-11-29 as a stopgap. Google Cloud is still the target. No API key is created or stored | On 2026-11-29 Google refused this project both Google-billed routes: the quota request was denied within seconds, and activating the Anthropic-managed Marketplace offering is restricted. Details in section 3. |
 
 ## 1. Architecture
 
@@ -157,20 +158,27 @@ calls to the pinned model. So the proxy enforces a hard dollar cap per session i
 
 ### How the proxy attaches credentials
 
-Claude Code is started with `CLAUDE_CODE_USE_VERTEX=1`, `ANTHROPIC_VERTEX_BASE_URL` set to
-the proxy and `CLAUDE_CODE_SKIP_VERTEX_AUTH=1`. With those it sends no credential at all.
-The proxy:
+Since 2026-11-29 (decision 8) the upstream is `api.anthropic.com`. Claude Code in the
+session is pointed at the proxy and holds no credential. The proxy:
 
 - reads one table, `models.toml`, that names each allowed model, its paths, how its replies
-  report token counts, and its prices. No model name is written in the proxy's code
-- accepts only `POST` to the pinned model's `rawPredict`, `streamRawPredict` and
-  `count-tokens` paths, and refuses everything else
-- fills in the real project and location, and adds the Google access token
-- gets that token from the VM's identity on the VM, and on the laptop from the owner's
-  `gcloud auth application-default login` file, mounted read-only into this container only
+  report token counts, and its prices. No model name is written in the proxy's code. The two
+  Google routes stay in it as rows that are switched off
+- accepts only `POST` to the pinned model's paths, and refuses everything else
+- removes any credential header that arrives and adds a short-lived bearer token
 - reads the token counts in each reply, prices them and adds them to the ledger
 - refuses the call when the session, the day or the month has reached its cap
 - never sends a credential back
+
+Where the token comes from, with no API key anywhere:
+
+- On the VM, the proxy asks the metadata server for a Google identity token for the VM's
+  service account and exchanges it at Anthropic's Workload Identity Federation for a token
+  that lasts 10 minutes, is limited to inference and belongs to the `container-stack`
+  workspace. A federation rule in Anthropic's console pins the service account's numeric id
+  and email.
+- On a laptop, the owner signs in once with `ant auth login` for that workspace. The folder
+  that login writes is mounted read-only into the proxy container only.
 
 ### The launcher
 
@@ -198,9 +206,11 @@ because of the rulesets.
 | GitHub Actions | Repo secrets with the same names, set by the bootstrap script |
 | The VM | A `.env` written at start-up from values Terraform sets |
 
-No setting is a secret. The real secrets live elsewhere: the App key is in the owner's key
-store locally and in Secret Manager in the cloud; model credentials come from the owner's
-Google sign-in locally and from the VM's identity in the cloud.
+No setting is a secret. The ids the proxy needs (organization, workspace, federation rule,
+service account) are settings too. The real secrets live elsewhere: the App key is in the
+owner's key store locally and in Secret Manager in the cloud. The only secret-like file in
+the model route is the laptop's `ant` login folder, which holds a refresh token and never
+leaves the laptop. On the VM the model tokens come from the VM's identity.
 
 ### Changing the model later
 
@@ -289,10 +299,10 @@ and the rest of the plan is unchanged.
 
 | Service | Used for | Why |
 |---|---|---|
-| Agent Platform (`aiplatform.googleapis.com`) | Claude for agent sessions | The owner's decision. Billed to the project, so no API key exists anywhere |
+| Agent Platform (`aiplatform.googleapis.com`) | Not used for now | On 2026-11-29 Google refused this project the Claude quota and the Marketplace offering, so sessions use Anthropic's API (decision 8). Still the target |
 | Compute Engine | One `e2-medium` VM, 20 GB disk, Debian 13, Docker Engine from Docker's repository | The simplest host that runs the Compose file unchanged |
 | VPC firewall | No inbound rule at all | Nothing on the VM listens. Operator actions arrive through a bucket, not SSH |
-| Secret Manager | The App key | The bootstrap script adds the value. Terraform only grants access to it, so the value is never in Terraform or its state |
+| Secret Manager | The App key, and nothing else | The bootstrap script adds the value. Terraform only grants access to it, so the value is never in Terraform or its state |
 | Cloud Storage | Three buckets: Terraform state, pipeline outputs, requests and results | State needs a locked store. The other two are how files leave and reach the VM |
 | IAM and Workload Identity Federation | GitHub Actions signs in with no key | The owner's guardrail |
 | Cloud Billing budgets | Alerts at 50, 80 and 100 percent of $75, and a spend cap on Agent Platform | Alerts tell. Section 7 says what stops |
@@ -311,7 +321,7 @@ service account keys, SSH.
 | `terraform-plan` | The `plan` workflow, on pull requests the owner triggers | Federation from GitHub | Read the project's configuration and the state bucket. Changes nothing |
 | `terraform-apply` | The `apply` workflow: `main` only, behind the `production` environment the owner approves | Federation from GitHub | Create, change and destroy the project's resources, including access rules. In effect it owns the project. It has no role on the billing account |
 | `operator` | The `operate` and `pipeline` workflows on `main` | Federation from GitHub | Start, stop and read one VM. Write request files and read result files in one bucket. Nothing else |
-| `stack-vm` | The VM | The VM's own identity | Call Claude models (one permission). Read the one secret. Read and write the outputs and requests buckets. Run BigQuery jobs. Write logs |
+| `stack-vm` | The VM | The VM's own identity: a service account of its own, not the Compute Engine default one, because Anthropic's federation rule names it | Get identity tokens that Anthropic exchanges for model tokens. No permission to call Claude models on Google Cloud. Read the one secret. Read and write the outputs and requests buckets. Run BigQuery jobs. Write logs |
 | The GitHub App | The watcher | Its key | Hour-long tokens for one repo at a time: contents, issues, pull requests. It can't push to `main`, approve, or change workflows |
 | The workflow token | The `images` workflow | GitHub | Push images to `ghcr.io` |
 
@@ -383,17 +393,22 @@ paste the output to the owner. On the VM the `operate` workflow prints it in its
 
 ### What stops spending
 
+Model spend is stopped by four layers, outermost first: a prepaid balance at Anthropic with
+auto-reload off, a monthly spend limit of $45 on the `container-stack` workspace, the
+proxy's limits, and the per-task limits.
+
 | Cap | Enforced by | What it stops |
 |---|---|---|
-| Only the owner's label starts work | task-agent, as today | Any spend the owner didn't ask for |
-| Per task: 40 turns, $3.00, 50 minutes | Claude Code's flags from `origin/main`; the launcher kills the container at the time limit | One runaway session. The dollar figure is Claude Code's own estimate |
-| Per session, hard: $3.75 | `model-proxy` refuses further calls | Agent-run code calling the proxy itself; drift in the estimate above |
+| Prepaid balance, auto-reload off | Anthropic's billing | All model spend once the balance is used up |
+| Monthly spend limit, $45, on the `container-stack` workspace | Anthropic's console | A backstop if the proxy's ledger fails |
+| Per session, hard: $3.75 | `model-proxy` refuses further calls | Agent-run code calling the proxy itself; drift in the per-task estimate |
 | Per day $10, per month $44, hard | `model-proxy`'s ledger refuses further calls | All model spend. Tasks go to `status:blocked` with the reason |
+| Per task: 40 turns, $3.00, 50 minutes | Claude Code's flags from `origin/main`; the launcher kills the container at the time limit | One runaway session. The dollar figure is Claude Code's own estimate |
+| Only the owner's label starts work | task-agent, as today | Any spend the owner didn't ask for |
 | One pinned model | `--model` from `origin/main`; the proxy refuses any other | A dearer model |
 | Two jobs at once | The launcher | Pile-ups |
 | Fixed infrastructure | Terraform: one VM, no autoscaling, no load balancer | Growth nobody asked for |
 | Bytes billed per query | The pipeline sets a maximum; BigQuery fails the query without charge | A query that scans too much |
-| Google's spend cap on Agent Platform, $50 a month | Google Cloud Billing | A backstop if the ledger fails. Google says it is not instant |
 | The stop button | The `operate` workflow stops the VM | Everything except the disk, about $2 a month |
 
 Budget alerts stop nothing. Google's page says an alerts-only budget "doesn't automatically
@@ -401,6 +416,10 @@ cap" usage. The automatic stops are the proxy's ledger for the model and the fix
 everything else. I am not planning a function that disables billing at a threshold: it needs
 another powerful identity, Google warns it can delete resources, and the only cost that
 varies is the model, which the ledger already cuts off.
+
+The Google budget alerts no longer cover model spend, because that bill is Anthropic's. The
+estimate below is now two bills: about $30.30 idle on Google Cloud, and model spend at
+Anthropic under the proxy's $44 ceiling.
 
 ### Which model produced the round 1 numbers
 
@@ -463,13 +482,15 @@ In order. The first has a possible wait, so it comes before anything else.
    every later Google-side change is then a pull request you approve.
 3. Run the runtime trial on the laptop, with the commands I give you (section 3). Install
    Docker Desktop only if the trial fails.
-4. On the laptop, run `gcloud auth application-default login` once, for the model-proxy.
+4. On the laptop, run `ant auth login` once for the `container-stack` workspace, for the
+   model-proxy.
 5. Done on 2026-11-25: the round 1 watcher started again; `make init` ran for `container-stack`.
 6. At the end of phase 1, in one sitting: stop the round 1 watcher, `make up`, `make verify`.
 7. Make the four image packages public on GitHub. New packages start private.
 8. At the start of phase 2, store the App key in the secret, read from your key store, with
    the command I give you, on the laptop. This is the last time the laptop is needed.
-9. Create the spend cap on Agent Platform in the console, if the script can't.
+9. In Anthropic's console, connect the VM's service account under "Workload identity": a
+   federation rule that pins its numeric id and email.
 10. Approve each `apply` run on GitHub.
 11. Still open from round 1: delete the old GitHub App.
 
@@ -567,7 +588,8 @@ Each is tested at the step named, and I stop and show the evidence if it fails.
 | Open point | Tested in |
 |---|---|
 | Google's own `e2-medium` price table would not load. $24.46 comes from two other sources that agree | Phase 2, on the first bill line |
-| Claude quota. Settled on 2026-11-24: enabling the model was instant, but the new project's quota is zero, so calls are refused until Google grants a request. Still open: whether and when it does | Owner step 1 |
+| Claude quota. Settled on 2026-11-24: enabling the model was instant, but the new project's quota is zero, so calls are refused until Google grants a request. Both Google routes are closed to this account as of 2026-11-29: the quota request was denied and the Marketplace offering is restricted. They are tried again from time to time | Owner step 1, again from time to time |
+| Whether the workspace spend limit stops federated tokens | The first calls |
 | Whether Docker Engine runs inside one of Apple's container machines. If not, Docker Desktop or another engine | Phase 1, first day |
 | Whether my shell may talk to the laptop's container runtime. Today it can't reach Apple's service, so I tested nothing with it. If that stays, the owner runs the commands I hand over or allows the access | Phase 1, first day |
 | Whether Claude Code accepts a plain `http://` proxy address on a private network. If not, the proxy gets a certificate | Phase 1, first day |

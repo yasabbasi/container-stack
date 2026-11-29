@@ -63,3 +63,37 @@ def test_phase_1_step_4_uses_the_task_loop() -> None:
 
 def test_quota_row_is_settled() -> None:
     assert "| Claude quota. Settled on 2026-11-24" in section("## 10. What could not be confirmed")
+
+
+def test_decisions_record_the_anthropic_api_route() -> None:
+    part = section("## Decisions for the owner")
+    assert re.search(r"^\| 8 \| .*Anthropic's API.*2026-11-29", part, flags=re.M)
+
+
+def test_proxy_gets_short_lived_tokens_from_anthropic() -> None:
+    part = section("### How the proxy attaches credentials")
+    for word in ("`api.anthropic.com`", "10 minutes", "`ant auth login`", "switched off"):
+        assert word in part, word
+
+
+def test_stack_vm_is_its_own_service_account() -> None:
+    part = section("## 5. Identities and what each may do")
+    assert "not the Compute Engine default" in part
+
+
+def test_model_spend_stops_in_order() -> None:
+    part = section("### What stops spending")
+    order = ["prepaid balance", "$45", "proxy's limits", "per-task limits"]
+    assert [part.index(word) for word in order] == sorted(part.index(word) for word in order)
+
+
+def test_owner_connects_the_vm_under_workload_identity() -> None:
+    steps = section("## 8. What the owner does by hand")
+    assert "`ant auth login`" in steps
+    assert '"Workload identity"' in steps
+
+
+def test_open_point_on_spend_limit_and_federated_tokens() -> None:
+    part = section("## 10. What could not be confirmed")
+    assert "closed to this account as of 2026-11-29" in part
+    assert "stops federated tokens" in part
