@@ -20,7 +20,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: yasabbasi/task-agent
-          ref: 8d52e5486a7ed431ce0b798609078ec195b81362 # v1.0.0
+          ref: 59af116a2d4f5571a5db3c6fb8001c94749307f3 # v1.1.0
           path: task-agent
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
