@@ -82,7 +82,8 @@ def needed(where: str, table: dict[str, Any], keys: tuple[str, ...]) -> None:
 
 def positive(where: str, key: str, value: Any, whole: bool = False) -> Any:
     kinds = (int,) if whole else (int, Decimal)
-    if isinstance(value, bool) or not isinstance(value, kinds) or value <= 0:
+    finite = not isinstance(value, Decimal) or value.is_finite()
+    if isinstance(value, bool) or not isinstance(value, kinds) or not finite or value <= 0:
         kind = "a whole number" if whole else "a number"
         raise TableError(f"{where}: {key} must be {kind} above zero")
     return value if whole else Decimal(value)
@@ -163,7 +164,9 @@ def load(path: str | Path) -> Table:
 
 
 def count(usage: Mapping[str, Any], key: str) -> int:
-    value = usage.get(key, 0)
+    value = usage.get(key)
+    if value is None:
+        return 0
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise TableError(f"usage: {key} must be a whole number of 0 or more")
     return value
@@ -173,18 +176,21 @@ def tokens_cost(prices: Mapping[str, Decimal], usage: Any) -> Decimal:
     if not isinstance(usage, Mapping):
         raise TableError("usage must be a mapping")
     total = sum((count(usage, key) * prices[key] for key in PRICES[:3]), start=Decimal(0))
+    written = count(usage, "cache_creation_input_tokens")
     split = usage.get("cache_creation")
     if split is None:
-        hour = count(usage, "cache_creation_input_tokens")
-        return total + hour * prices["ephemeral_1h_input_tokens"]
+        split = {}
     if not isinstance(split, Mapping):
         raise TableError("usage: cache_creation must be a mapping")
-    return total + sum((count(split, key) * prices[key] for key in PRICES[3:]), Decimal(0))
+    parts = {key: count(split, key) for key in PRICES[3:]}
+    unsplit = max(written - sum(parts.values()), 0)
+    total += sum((parts[key] * prices[key] for key in PRICES[3:]), Decimal(0))
+    return total + unsplit * prices["ephemeral_1h_input_tokens"]
 
 
 def cost(row: Model, usage: Any) -> Decimal:
     """The dollars a reply cost, from its usage mapping."""
-    if isinstance(usage, Mapping) and "iterations" in usage:
+    if isinstance(usage, Mapping) and usage.get("iterations") is not None:
         entries = usage["iterations"]
         if not isinstance(entries, list):
             raise TableError("usage: iterations must be a list")

@@ -115,6 +115,10 @@ def test_invalid_toml_is_refused(tmp_path: Path) -> None:
         ("input_tokens = 1\n", "input_tokens = 1\nweb_search = 1\n", r"prices: web_search"),
         ("output_tokens = 2", "output_tokens = 0", r"models\[0\].prices: output_tokens"),
         ("output_tokens = 2", 'output_tokens = "2"', r"models\[0\].prices: output_tokens"),
+        ("month = 3.0", "month = inf", "caps: month"),
+        ("month = 3.0", "month = nan", "caps: month"),
+        ("output_tokens = 2", "output_tokens = inf", r"models\[0\].prices: output_tokens"),
+        ("output_tokens = 2", "output_tokens = nan", r"models\[0\].prices: output_tokens"),
         ('credential = "g"\n', "", r"models\[1\]: credential"),
         ('credential = "g"\n', 'credential = "g"\npaths = "/a"\n', r"models\[1\]: paths"),
         ('credential = "g"\n', 'credential = "g"\nprices = 1\n', r"models\[1\]: prices"),
@@ -151,6 +155,26 @@ def test_cache_writes_without_a_split_are_priced_at_one_hour() -> None:
 
 def test_missing_counters_count_as_zero() -> None:
     assert models.cost(repo_row(), {}) == 0
+
+
+def test_null_counters_count_as_zero_and_null_mappings_as_absent() -> None:
+    usage = {
+        "input_tokens": None,
+        "cache_creation_input_tokens": 1000,
+        "cache_creation": None,
+        "iterations": None,
+    }
+    assert models.cost(repo_row(), usage) == Decimal("0.008")
+    split = {"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": None}
+    assert models.cost(repo_row(), {"cache_creation": split}) == Decimal("0.005")
+
+
+def test_cache_writes_the_split_misses_are_priced_at_one_hour() -> None:
+    usage = {
+        "cache_creation_input_tokens": 3000,
+        "cache_creation": {"ephemeral_5m_input_tokens": 2000},
+    }
+    assert models.cost(repo_row(), usage) == Decimal("0.018")
 
 
 def test_iterations_replace_the_top_level_counters() -> None:
