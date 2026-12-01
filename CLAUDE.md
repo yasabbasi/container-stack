@@ -25,8 +25,9 @@ a cloud VM: a Compose file, image definitions, Terraform for each cloud host, an
 
 ## This repo
 
-- Don't change `terraform/`, `images/` or `compose.yaml`. A person changes those, and nothing
-  reaches a cloud project until the owner approves it.
+- Don't change `terraform/`, `images/`, `compose.yaml`, `jobs.toml` or `models.toml`. A person
+  changes those, and nothing reaches a cloud project until the owner approves it.
+- `src/` stays under 1,500 lines; `make check` counts them. Prefer deleting to adding.
 - Never write a project id, a billing id, an email address or a key into any file.
 - No text treats one OS or one cloud as the default. Put what is specific to one in a
   "Platform note" or in that host's own folder.
