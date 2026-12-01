@@ -1,0 +1,78 @@
+# The models a session may call, what a call may ask for, and the spending caps. A person
+# changes this file; agents may not. The model-proxy refuses anything this file does not
+# allow, and no model name is written in its code.
+#
+#   host          where the model is served
+#   credential    which of the proxy's token sources signs the call
+#   paths         the only paths the proxy forwards, as POST
+#   unpriced      paths whose replies cost nothing
+#   body_keys     the only top-level keys a request body may have
+#   betas         the only values the anthropic-beta header may hold
+#   tool_types    the tool types a request may declare; a tool with no type counts as "custom"
+#   source_types  the source types a content block may have, at any depth. "url" and "file"
+#                 are left out: they would make the model's servers fetch for the session
+#   prices        dollars per million tokens, by the name of the counter in a reply's usage
+
+# Dollars. The proxy refuses further calls once one of these is reached. Calls already on
+# their way are not stopped, so [limits] bounds what they can add.
+[caps]
+session = 3.75
+day = 10.00
+month = 44.00
+
+#   max_tokens  the most output one call may ask for
+#   body_bytes  the largest request body
+#   inflight    priced calls one job may have under way at once; more wait their turn
+[limits]
+max_tokens = 64000
+body_bytes = 4000000
+inflight = 2
+
+# body_keys and betas hold first values. The stack's first run against a stand-in model
+# shows what the pinned Claude Code sends, and a refusal names the key or value.
+[[models]]
+name = "claude-opus-5-5"
+enabled = true
+host = "api.anthropic.com"
+credential = "anthropic"
+paths = ["/v1/messages", "/v1/messages/count_tokens"]
+unpriced = ["/v1/messages/count_tokens"]
+body_keys = [
+  "max_tokens",
+  "messages",
+  "metadata",
+  "model",
+  "output_config",
+  "stop_sequences",
+  "stream",
+  "system",
+  "temperature",
+  "thinking",
+  "tool_choice",
+  "tools",
+]
+betas = []
+tool_types = ["custom"]
+source_types = ["base64", "text", "content"]
+
+[models.prices]
+input_tokens = 4.00
+output_tokens = 20.00
+cache_read_input_tokens = 0.20
+ephemeral_5m_input_tokens = 5.00
+ephemeral_1h_input_tokens = 8.00
+
+# The two routes below are switched off: on 2026-11-29 Google refused this project both.
+# Their paths and the rest of their rules are filled in when a route opens.
+
+[[models]]
+name = "claude-opus-5-5"
+enabled = false
+host = "aiplatform.googleapis.com"
+credential = "google"
+
+[[models]]
+name = "claude-opus-5-5"
+enabled = false
+host = "claude.googleapis.com"
+credential = "google"

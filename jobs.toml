@@ -1,0 +1,114 @@
+# What each kind of job container is. A person changes this file; agents may not.
+#
+# A request to the launcher names a kind, a worktree and a command line. Everything else
+# about the container comes from here. The launcher runs:
+#
+#   docker run --rm --name <name> <args> <image> <command>
+#
+#   image     the name of the setting that holds the image
+#   seconds   the job is stopped after this long
+#   worktree  true when the request must name a worktree under WORK_ROOT
+#   net       which of its slot's networks the job is on
+#   announce  true when the launcher tells the model-proxy which job has this address
+#   command   the command line. Without it, the request gives one
+#   like      take every value not given here from another kind
+#   args      arguments for docker run; {worktree}, {network} and {address} are filled in
+
+# The only other container allowed on each kind of network. The launcher checks, before
+# every job, that the network is internal and holds nothing else.
+[peers]
+session = "model-proxy"
+index = "index-proxy"
+
+# One job per slot, so two jobs at most. Each slot has networks of its own, so two jobs
+# can't reach each other.
+[[slots]]
+session = { network = "stack-session-1", address = "10.89.1.11" }
+index = { network = "stack-index-1", address = "10.89.11.11" }
+
+[[slots]]
+session = { network = "stack-session-2", address = "10.89.2.11" }
+index = { network = "stack-index-2", address = "10.89.12.11" }
+
+# Runs agent-written code and holds nothing. Read-only image, only its worktree writable,
+# and one network whose only other member is the model-proxy.
+[kinds.session]
+image = "SESSION_IMAGE"
+seconds = 3300
+worktree = true
+net = "session"
+announce = true
+args = [
+  "--init",
+  "--pull", "never",
+  "--no-healthcheck",
+  "--log-driver", "none",
+  "--read-only",
+  "--user", "1000:1000",
+  "--cap-drop", "ALL",
+  "--security-opt", "no-new-privileges",
+  "--pids-limit", "512",
+  "--ulimit", "core=0",
+  "--memory", "1536m",
+  "--memory-swap", "1536m",
+  "--cpus", "1.5",
+  "--network", "{network}",
+  "--ip", "{address}",
+  "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m",
+  "--tmpfs", "/home/agent:rw,noexec,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700",
+  "--mount", "type=bind,source={worktree},target={worktree}",
+  "--mount", "type=bind,source={worktree}/.git,target={worktree}/.git,readonly",
+  "--workdir", "{worktree}",
+  "--env", "HOME=/home/agent",
+  "--env", "ANTHROPIC_BASE_URL=http://model-proxy:8080",
+  "--env", "ANTHROPIC_AUTH_TOKEN=none",
+  "--env", "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1",
+  "--env", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
+  "--env", "UV_NO_CONFIG=1",
+  "--env", "UV_NO_SYNC=1",
+  "--env", "UV_OFFLINE=1",
+  "--env", "UV_PYTHON_DOWNLOADS=never",
+  "--env", "UV_CACHE_DIR={worktree}/.uv-cache",
+]
+
+# The verify probes, in the same box as a session by construction.
+[kinds.probe]
+like = "session"
+seconds = 300
+command = ["container-stack", "probe"]
+
+# Installs the locked dependencies. Its only route is the index-proxy.
+[kinds.prepare]
+image = "SESSION_IMAGE"
+seconds = 600
+worktree = true
+net = "index"
+announce = false
+command = ["uv", "sync", "--locked", "--quiet"]
+args = [
+  "--init",
+  "--pull", "never",
+  "--no-healthcheck",
+  "--log-driver", "none",
+  "--read-only",
+  "--user", "1000:1000",
+  "--cap-drop", "ALL",
+  "--security-opt", "no-new-privileges",
+  "--pids-limit", "512",
+  "--ulimit", "core=0",
+  "--memory", "1536m",
+  "--memory-swap", "1536m",
+  "--cpus", "1.5",
+  "--network", "{network}",
+  "--ip", "{address}",
+  "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m",
+  "--tmpfs", "/home/agent:rw,noexec,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700",
+  "--mount", "type=bind,source={worktree},target={worktree}",
+  "--mount", "type=bind,source={worktree}/.git,target={worktree}/.git,readonly",
+  "--workdir", "{worktree}",
+  "--env", "HOME=/home/agent",
+  "--env", "HTTPS_PROXY=http://index-proxy:3128",
+  "--env", "UV_NO_CONFIG=1",
+  "--env", "UV_PYTHON_DOWNLOADS=never",
+  "--env", "UV_CACHE_DIR={worktree}/.uv-cache",
+]

@@ -21,7 +21,7 @@ build-backend = "uv_build"
 # protected: top-level paths only a person may change, on top of task-agent's own list.
 [tool.task-agent]
 agent_commands = []
-protected = ["terraform", "images", "compose.yaml"]
+protected = ["terraform", "images", "compose.yaml", "jobs.toml", "models.toml"]
 
 [tool.ruff]
 line-length = 100
