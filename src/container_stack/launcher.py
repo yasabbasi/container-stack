@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import FrameType
 from typing import IO, Any
 
 KEYS = {"image", "seconds", "worktree", "net", "announce", "command", "like", "args"}
@@ -25,10 +27,20 @@ NAME = r"[a-z0-9][a-z0-9-]*"
 PROGRAM = re.compile(r"[A-Za-z0-9._-]+")
 LABEL = "container-stack.job"
 LIMIT = 4_000_000
+ARG_BYTES = 131_072
+ASK_SECONDS = 60
+READ_SECONDS = 10
+SEND_SECONDS = 10
+RETRY = 1.0
+CONNECTIONS = 16
 
 
 class JobsError(Exception):
     """jobs.toml holds something the launcher will not run."""
+
+
+class DockerError(Exception):
+    """A docker command could not start, took too long or failed."""
 
 
 @dataclass(frozen=True)
@@ -86,6 +98,8 @@ def kind_from(name: str, kinds: dict[str, Any], peers: dict[str, str], settings:
     for arg in values["args"]:
         if "{" in PLACEHOLDER.sub("", arg):
             raise JobsError(f"kind {name}: args holds an unknown placeholder in {arg}")
+    if ("--network", "{network}") not in zip(values["args"], values["args"][1:], strict=False):
+        raise JobsError(f"kind {name}: args lack --network followed by {{network}}")
     command = values.get("command")
     return Kind(
         name, settings[values["image"]], seconds, values["worktree"] is True, values["net"],
@@ -99,11 +113,21 @@ def load(path: str | Path, settings: Mapping[str, str]) -> Table:
     for key in sorted(set(data) - {"peers", "slots", "kinds"}):
         raise JobsError(f"jobs.toml: {key} is not a key jobs.toml describes")
     peers, slots, kinds = data.get("peers", {}), data.get("slots", []), data.get("kinds", {})
+    used: set[str] = set()
     for number, slot in enumerate(slots, 1):
         for peer in peers:
             net = slot.get(peer) if isinstance(slot, dict) else None
             if not (isinstance(net, dict) and words([net.get("network"), net.get("address")])):
                 raise JobsError(f"slot {number}: {peer} needs a network and an address")
+        for peer, net in slot.items():
+            if peer not in peers:
+                raise JobsError(f"slot {number}: {peer} is not in peers")
+            for key in sorted(set(net) - {"network", "address"}):
+                raise JobsError(f"slot {number}: {peer} has {key}, not just network and address")
+            for value in (net["network"], net["address"]):
+                if value in used:
+                    raise JobsError(f"slot {number}: {peer} uses {value} again")
+                used.add(value)
     return Table(peers, slots, {name: kind_from(name, kinds, peers, settings) for name in kinds})
 
 
@@ -126,7 +150,16 @@ def accept(request: Any, table: Table, work_root: str) -> Job | str:
         return Job(kind, worktree or "", kind.command)
     if not (words(argv) and argv and PROGRAM.fullmatch(argv[0])) or any("\0" in w for w in argv):
         return "argv must be a list of strings whose first word is a program name"
+    if not all(fits(word) for word in argv):
+        return f"each argv word must be UTF-8 and under {ARG_BYTES} bytes"
     return Job(kind, worktree or "", argv)
+
+
+def fits(word: str) -> bool:
+    try:
+        return len(word.encode()) < ARG_BYTES
+    except UnicodeEncodeError:
+        return False
 
 
 def command(job: Job, slot: dict[str, dict[str, str]], name: str) -> list[str]:
@@ -143,40 +176,88 @@ def docker(args: list[str]) -> subprocess.Popen[bytes]:
     return subprocess.Popen(["docker", *args], stdin=subprocess.DEVNULL, stdout=pipe, stderr=pipe)
 
 
-def ask(args: list[str]) -> tuple[int, bytes]:
-    process = docker(args)
-    out, _ = process.communicate()
-    return process.returncode, out
+def ask(args: list[str]) -> bytes:
+    """Run a docker command to its end within ASK_SECONDS and return what it printed."""
+    what = f"docker {' '.join(args[:2])}"
+    try:
+        process = docker(args)
+    except OSError as error:
+        raise DockerError(f"{what} could not start: {error}") from error
+    try:
+        out, err = process.communicate(timeout=ASK_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise DockerError(f"{what} passed its time limit of {ASK_SECONDS} seconds") from None
+    if process.returncode:
+        raise DockerError(f"{what}: {err.decode(errors='replace').strip()}")
+    return out
 
 
 def network_refusal(network: str, peer: str) -> str | None:
-    code, out = ask(["network", "inspect", network])
-    with contextlib.suppress(ValueError, TypeError, AttributeError):
-        (info,) = json.loads(out) if code == 0 else []
-        names = sorted(found["Name"] for found in (info.get("Containers") or {}).values())
-        if info.get("Internal") is True and names == [peer]:
-            return None
-    return f"network {network} is not internal with only {peer} on it"
+    out = ask(["network", "inspect", network])
+    try:
+        (info,) = json.loads(out)
+        names = sorted(found["Name"] for found in (info["Containers"] or {}).values())
+        internal = info["Internal"] is True
+    except ValueError, TypeError, KeyError, AttributeError, RecursionError:
+        return f"docker network inspect {network} printed something unexpected"
+    if not internal or names != [peer]:
+        return f"network {network} is not internal with only {peer} on it"
+    return None
 
 
-def send(conn: socket.socket, lock: threading.Lock, message: dict[str, Any]) -> None:
-    with lock, contextlib.suppress(OSError):
-        conn.sendall(json.dumps(message).encode() + b"\n")
+def remove(name: str, stopping: bool) -> None:
+    """Stop and remove a container until docker ps no longer lists it."""
+    listed = b"unknown"
+    while listed:
+        for args in [["stop", "-t", "10", name]] * stopping + [["rm", "--force", name]]:
+            try:
+                ask(args)
+            except DockerError as error:
+                print(f"launcher: {error}", file=sys.stderr)
+        try:
+            listed = ask(["ps", "--all", "--quiet", "--filter", f"name=^{name}$"]).strip()
+        except DockerError as error:
+            print(f"launcher: {error}", file=sys.stderr)
+        stopping = True
+        if listed:
+            time.sleep(RETRY)
 
 
-def pump(conn: socket.socket, lock: threading.Lock, stream: IO[bytes], name: str) -> None:
+class Reply:
+    """Sends JSON lines on a connection; a send that fails or stalls marks it broken."""
+
+    def __init__(self, conn: socket.socket) -> None:
+        self.conn, self.lock, self.broken = conn, threading.Lock(), threading.Event()
+
+    def send(self, message: dict[str, Any]) -> None:
+        """Send one line unless the connection is already broken."""
+        with self.lock:
+            if self.broken.is_set():
+                return
+            try:
+                self.conn.sendall(json.dumps(message).encode() + b"\n")
+            except OSError:
+                self.broken.set()
+
+
+def pump(reply: Reply, stream: IO[bytes], name: str) -> None:
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     with stream:
         while chunk := os.read(stream.fileno(), 65536):
             if text := decoder.decode(chunk):
-                send(conn, lock, {"stream": name, "data": text})
+                reply.send({"stream": name, "data": text})
     if text := decoder.decode(b"", final=True):
-        send(conn, lock, {"stream": name, "data": text})
+        reply.send({"stream": name, "data": text})
 
 
-def watch(conn: socket.socket, process: subprocess.Popen[bytes], seconds: float) -> str:
+def watch(reply: Reply, process: subprocess.Popen[bytes], seconds: float) -> str:
     deadline = time.monotonic() + seconds
+    conn = reply.conn
     while process.poll() is None:
+        if reply.broken.is_set():
+            return "closed"
         left = deadline - time.monotonic()
         if left <= 0:
             return "timeout"
@@ -189,32 +270,26 @@ def watch(conn: socket.socket, process: subprocess.Popen[bytes], seconds: float)
     return "exit"
 
 
-def stream(
-    conn: socket.socket,
-    lock: threading.Lock,
-    process: subprocess.Popen[bytes],
-    name: str,
-    seconds: float,
-) -> None:
+def stream(reply: Reply, process: subprocess.Popen[bytes], name: str, seconds: float) -> None:
     assert process.stdout and process.stderr
     pumps = [
-        threading.Thread(target=pump, args=(conn, lock, output, label))
+        threading.Thread(target=pump, args=(reply, output, label))
         for output, label in ((process.stdout, "stdout"), (process.stderr, "stderr"))
     ]
     for thread in pumps:
         thread.start()
     ended = "closed"
     try:
-        ended = watch(conn, process, seconds)
+        ended = watch(reply, process, seconds)
     finally:
-        if ended != "exit":
-            ask(["stop", "--time", "10", name])
-            ask(["rm", "--force", name])
+        if process.poll() is None:
+            process.kill()
         code = process.wait()
+        remove(name, ended != "exit")
         for thread in pumps:
             thread.join()
     if ended != "closed":
-        send(conn, lock, {"exit": 124 if ended == "timeout" else code})
+        reply.send({"exit": 124 if ended == "timeout" else code})
 
 
 class Launcher:
@@ -224,14 +299,18 @@ class Launcher:
         self.table, self.work_root, self.sessions = table, work_root, sessions
         self.free = list(range(len(table.slots)))
         self.lock = threading.Lock()
+        self.open = threading.BoundedSemaphore(CONNECTIONS)
 
-    def start(self, path: str) -> socket.socket:
-        """Remove old jobs and announcements and listen on the Unix socket at path."""
-        _, out = ask(["ps", "--all", "--quiet", "--filter", f"label={LABEL}"])
-        if ids := out.decode().split():
+    def clear(self) -> None:
+        """Remove every labelled container, then every announcement."""
+        if ids := ask(["ps", "--all", "--quiet", "--filter", f"label={LABEL}"]).decode().split():
             ask(["rm", "--force", *ids])
         for entry in self.sessions.iterdir():
             entry.unlink()
+
+    def start(self, path: str) -> socket.socket:
+        """Remove old jobs and announcements and listen on the Unix socket at path."""
+        self.clear()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
         listener = socket.socket(socket.AF_UNIX)
@@ -240,38 +319,62 @@ class Launcher:
             listener.bind(path)
         finally:
             os.umask(umask)
-        os.chmod(path, 0o660)
         listener.listen()
         return listener
 
+    def terminate(self, signum: int, frame: FrameType | None) -> None:
+        """Remove every job and announcement, then exit."""
+        self.clear()
+        raise SystemExit(0)
+
     def serve(self, listener: socket.socket) -> None:
-        """Serve each connection on a thread of its own."""
+        """Serve each connection on a thread of its own, CONNECTIONS at most at once."""
         while True:
-            conn, _ = listener.accept()
-            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+            self.open.acquire()
+            try:
+                conn, _ = listener.accept()
+            except BaseException:
+                self.open.release()
+                raise
+            threading.Thread(target=self.serve_one, args=(conn,), daemon=True).start()
+
+    def serve_one(self, conn: socket.socket) -> None:
+        try:
+            self.handle(conn)
+        finally:
+            self.open.release()
 
     def handle(self, conn: socket.socket) -> None:
         """Answer one connection with a refusal or the output and exit of its job."""
-        lock = threading.Lock()
+        reply = Reply(conn)
         with conn:
-            if refusal := self.respond(conn, lock):
-                send(conn, lock, {"refused": refusal})
+            try:
+                refusal = self.respond(conn, reply)
+            except Exception as error:
+                refusal = f"the launcher failed: {type(error).__name__}: {error}"
+            if refusal:
+                reply.send({"refused": " ".join(refusal.split())})
 
-    def respond(self, conn: socket.socket, lock: threading.Lock) -> str | None:
+    def respond(self, conn: socket.socket, reply: Reply) -> str | None:
         line = bytearray()
+        deadline = time.monotonic() + READ_SECONDS
         while b"\n" not in line[-65536:] and len(line) <= LIMIT:
+            conn.settimeout(max(deadline - time.monotonic(), 0.001))
             try:
                 chunk = conn.recv(65536)
+            except TimeoutError:
+                return f"a request must arrive within {READ_SECONDS} seconds"
             except OSError:
                 return None
             if not chunk:
                 return None
             line += chunk
+        conn.settimeout(SEND_SECONDS)
         if b"\n" not in line or line.index(b"\n") > LIMIT:
             return f"a request line is at most {LIMIT} bytes"
         try:
             job = accept(json.loads(line[: line.index(b"\n")]), self.table, self.work_root)
-        except ValueError:
+        except ValueError, RecursionError:
             return "a request is one line of JSON"
         if isinstance(job, str):
             return job
@@ -280,12 +383,12 @@ class Launcher:
         if slot is None:
             return "every slot is taken"
         try:
-            return self.run(conn, lock, job, slot)
+            return self.run(reply, job, slot)
         finally:
             with self.lock:
                 self.free.append(slot)
 
-    def run(self, conn: socket.socket, lock: threading.Lock, job: Job, slot: int) -> str | None:
+    def run(self, reply: Reply, job: Job, slot: int) -> str | None:
         net = self.table.slots[slot][job.kind.net]
         if refusal := network_refusal(net["network"], self.table.peers[job.kind.net]):
             return refusal
@@ -297,7 +400,7 @@ class Launcher:
                 temporary.write_text(name)
                 os.replace(temporary, announced)
             process = docker(command(job, self.table.slots[slot], name)[1:])
-            stream(conn, lock, process, name, job.kind.seconds)
+            stream(reply, process, name, job.kind.seconds)
         finally:
             if announced:
                 announced.unlink(missing_ok=True)
@@ -318,5 +421,11 @@ def main(argv: list[str]) -> int:
         print(f"launcher: {error}", file=sys.stderr)
         return 2
     served = Launcher(table, env["WORK_ROOT"], Path(env["SESSIONS_DIR"]))
-    served.serve(served.start(env["LAUNCHER_SOCKET"]))
+    try:
+        listener = served.start(env["LAUNCHER_SOCKET"])
+        signal.signal(signal.SIGTERM, served.terminate)
+        served.serve(listener)
+    except (DockerError, OSError) as error:
+        print(f"launcher: {error}", file=sys.stderr)
+        return 1
     return 0

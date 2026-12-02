@@ -1,9 +1,12 @@
 import dataclasses
 import json
 import os
+import signal
 import socket
 import stat
+import subprocess
 import threading
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -35,13 +38,16 @@ args = ["--network", "{network}", "--ip", "{address}", "--workdir", "{worktree}"
 like = "session"
 command = ["probe"]
 """
+TWIN = '[[slots]]\nsession = {{ network = "{net}", address = "{ip}" }}\n\n[kinds.session]'
 INTERNAL = {"Internal": True, "Containers": {"a1": {"Name": "model-proxy"}}}
 
 
 class Process:
     """Stands in for a docker process; a held one runs until end() is called."""
 
-    def __init__(self, out: bytes = b"", code: int = 0, held: bool = False) -> None:
+    def __init__(
+        self, out: bytes = b"", code: int = 0, held: bool = False, err: bytes = b""
+    ) -> None:
         out_read, self.out_write = os.pipe()
         err_read, self.err_write = os.pipe()
         self.stdout = os.fdopen(out_read, "rb")
@@ -49,8 +55,12 @@ class Process:
         self.returncode: int | None = None
         self.ended = threading.Event()
         os.write(self.out_write, out)
+        os.write(self.err_write, err)
         if not held:
             self.end(code)
+
+    def kill(self) -> None:
+        self.end(-9)
 
     def end(self, code: int) -> None:
         if self.returncode is None:
@@ -62,13 +72,25 @@ class Process:
     def poll(self) -> int | None:
         return self.returncode
 
-    def wait(self) -> int | None:
+    def wait(self, timeout: float | None = None) -> int | None:
         self.ended.wait(5)
         return self.returncode
 
-    def communicate(self) -> tuple[bytes, bytes]:
+    def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
         with self.stdout, self.stderr:
             return self.stdout.read(), self.stderr.read()
+
+
+class Hung(Process):
+    """A docker process that never finishes on its own."""
+
+    def __init__(self) -> None:
+        super().__init__(held=True)
+
+    def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("docker", timeout or 0)
+        return super().communicate()
 
 
 class Docker:
@@ -81,13 +103,26 @@ class Docker:
         self.started = threading.Event()
         self.run = Process()
         self.on_run: Any = None
+        self.on_call: Any = None
+        self.lives = 0
+        self.errors: dict[str, bytes] = {}
+        self.hung: set[str] = set()
 
     def __call__(self, args: list[str]) -> Process:
         self.calls.append(args)
+        if self.on_call:
+            self.on_call(args)
+        if args[0] in self.hung:
+            return Hung()
+        if args[0] in self.errors:
+            return Process(err=self.errors[args[0]], code=1)
         if args[:2] == ["network", "inspect"]:
             return Process(json.dumps(self.network).encode())
-        if args[0] == "ps":
+        if args[0] == "ps" and args[-1].startswith("label="):
             return Process(b"old1\nold2\n")
+        if args[0] == "ps":
+            self.lives -= 1
+            return Process(b"abc123\n" if self.lives >= 0 else b"")
         if args[0] == "run":
             if self.on_run:
                 self.on_run(args)
@@ -121,6 +156,7 @@ def request(kind: str = "session", worktree: Any = TREE, argv: Any = None) -> di
 def docker(monkeypatch: pytest.MonkeyPatch) -> Docker:
     fake = Docker()
     monkeypatch.setattr(launcher, "docker", fake)
+    monkeypatch.setattr(launcher, "RETRY", 0)
     return fake
 
 
@@ -177,6 +213,11 @@ def test_the_repo_table_loads_and_probe_is_filled_from_session() -> None:
             '{ network = "net-1" }',
             ["slot", "session"],
         ),
+        ('"--network", "{network}", ', "", ["session", "args", "--network"]),
+        ('"--network", "{network}"', '"--network", "x", "--label", "{network}"', ["args"]),
+        ('address = "10.0.0.2" }', 'address = "10.0.0.2", mac = "x" }', ["slot 1", "mac"]),
+        ("[kinds.session]", f"{TWIN.format(net='net-1', ip='10.0.0.3')}", ["slot 2", "net-1"]),
+        ("[kinds.session]", f"{TWIN.format(net='net-2', ip='10.0.0.2')}", ["slot 2", "10.0.0.2"]),
     ],
 )
 def test_a_bad_table_is_refused_naming_the_kind_and_the_key(
@@ -240,7 +281,19 @@ def test_a_kind_with_a_command_takes_none_or_its_own() -> None:
 
 
 @pytest.mark.parametrize(
-    "argv", [[], "claude", [1], ["claude", "a\0b"], ["/bin/sh"], ["$(x)"], ["a b"]]
+    "argv",
+    [
+        [],
+        "claude",
+        [1],
+        ["claude", "a\0b"],
+        ["/bin/sh"],
+        ["$(x)"],
+        ["a b"],
+        ["claude", "\ud800"],
+        ["claude", "x" * 131_072],
+        ["claude", "é" * 65_536],
+    ],
 )
 def test_a_bad_command_line_is_refused(argv: Any) -> None:
     assert isinstance(launcher.accept(request(argv=argv), repo(), WORK), str)
@@ -296,6 +349,10 @@ def test_a_request_while_every_slot_is_taken_is_refused(docker: Docker, tmp_path
         [{"Internal": True, "Containers": {}}],
         [{"Internal": True, "Containers": {"a": {"Name": "model-proxy"}, "b": {"Name": "x"}}}],
         [{"Internal": True, "Containers": {"a": {"Name": "index-proxy"}}}],
+        [{"Internal": True, "Containers": {"a": {"Name": "x-model-proxy"}}}],
+        [{"Internal": "true", "Containers": {"a": {"Name": "model-proxy"}}}],
+        [INTERNAL, INTERNAL],
+        [{"Internal": True, "Containers": {"a": {"Id": "a"}}}],
         [],
         "nonsense",
     ],
@@ -310,6 +367,43 @@ def test_a_network_that_is_not_internal_and_held_by_its_peer_alone_is_refused(
     assert "stack-session-" in reply["refused"]
     assert [call[0] for call in fake.calls] == ["network"]
     assert sorted(served.free) == [0, 1]
+
+
+def test_a_failed_network_inspect_is_refused_with_dockers_message(
+    docker: Docker, tmp_path: Path
+) -> None:
+    docker.errors["network"] = b"Error: network stack-session-1 not found"
+    (reply,) = send(serving(tmp_path), request()).rest()
+    assert "network stack-session-1 not found" in reply["refused"]
+    assert "internal" not in reply["refused"]
+
+
+def test_a_docker_call_past_its_time_limit_is_a_failure(docker: Docker, tmp_path: Path) -> None:
+    docker.hung.add("network")
+    (reply,) = send(serving(tmp_path), request()).rest()
+    assert "time" in reply["refused"] and "internal" not in reply["refused"]
+
+
+@pytest.mark.parametrize("trouble", ["start", "sessions"])
+def test_any_error_while_serving_becomes_a_refusal(
+    trouble: str, docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(args: list[str]) -> None:
+        raise FileNotFoundError("docker not found")
+
+    served = serving(tmp_path)
+    if trouble == "start":
+        docker.on_run = fail
+    else:
+        served.sessions = tmp_path / "missing"
+    (reply,) = send(served, request()).rest()
+    assert "refused" in reply
+    assert sorted(served.free) == [0, 1]
+
+
+def test_json_nested_too_deep_is_refused(docker: Docker, tmp_path: Path) -> None:
+    (reply,) = Client(serving(tmp_path), b"[" * 1_000_000 + b"\n").rest()
+    assert "refused" in reply
 
 
 def test_the_network_checked_is_the_one_for_the_kind(docker: Docker, tmp_path: Path) -> None:
@@ -362,9 +456,54 @@ def test_closing_the_connection_stops_and_removes_the_container(
     client.sock.close()
     client.thread.join(5)
     name = docker.name()
-    assert docker.calls[-2:] == [["stop", "--time", "10", name], ["rm", "--force", name]]
+    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], ps(name)]
+    assert docker.run.returncode == -9
     assert sorted(served.free) == [0, 1]
     assert list(tmp_path.iterdir()) == []
+
+
+def ps(name: str) -> list[str]:
+    return ["ps", "--all", "--quiet", "--filter", f"name=^{name}$"]
+
+
+def test_a_client_gone_before_the_container_exists_still_ends_the_job(
+    docker: Docker, tmp_path: Path
+) -> None:
+    docker.errors["stop"] = b"Error: No such container"
+    served = serving(tmp_path)
+    client = send(served, request())
+    client.sock.shutdown(socket.SHUT_WR)
+    assert docker.started.wait(5)
+    assert not any("exit" in line for line in client.rest())
+    name = docker.name()
+    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], ps(name)]
+    assert docker.run.returncode == -9
+    assert sorted(served.free) == [0, 1] and list(tmp_path.iterdir()) == []
+
+
+def test_a_container_that_outlives_docker_run_is_removed_before_the_exit(
+    docker: Docker, tmp_path: Path
+) -> None:
+    docker.held, docker.lives = False, 2
+    seen: list[list[Path]] = []
+    docker.on_call = lambda args: seen.append(list(tmp_path.iterdir()))
+    served = serving(tmp_path)
+    replies = send(served, request()).rest()
+    name = docker.name()
+    stop, rm = ["stop", "-t", "10", name], ["rm", "--force", name]
+    assert docker.calls[2:] == [rm, ps(name), stop, rm, ps(name), stop, rm, ps(name)]
+    assert all(seen[2:]) and replies[-1] == {"exit": 0}
+    assert sorted(served.free) == [0, 1] and list(tmp_path.iterdir()) == []
+
+
+def test_a_failed_stop_or_rm_is_reported_and_retried(
+    docker: Docker, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docker.held, docker.lives = False, 1
+    docker.errors["rm"] = b"Error: removal already in progress"
+    send(serving(tmp_path), request()).rest()
+    assert [call[0] for call in docker.calls[2:]] == ["rm", "ps", "stop", "rm", "ps"]
+    assert "removal already in progress" in capsys.readouterr().err
 
 
 def test_a_job_past_its_time_is_stopped_and_reports_124(docker: Docker, tmp_path: Path) -> None:
@@ -374,7 +513,55 @@ def test_a_job_past_its_time_is_stopped_and_reports_124(docker: Docker, tmp_path
     replies = send(served, request()).rest()
     name = docker.name()
     assert replies[-1] == {"exit": 124}
-    assert docker.calls[-2:] == [["stop", "--time", "10", name], ["rm", "--force", name]]
+    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], ps(name)]
+
+
+class Stalled:
+    """A server end of a connection whose every send times out."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.sock, name)
+
+    def __enter__(self) -> Stalled:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.sock.close()
+
+    def sendall(self, data: bytes) -> None:
+        raise TimeoutError("timed out")
+
+
+def test_a_stalled_send_counts_as_a_disconnect(docker: Docker, tmp_path: Path) -> None:
+    served = serving(tmp_path)
+    server, client = socket.socketpair()
+    client.sendall(json.dumps(request()).encode() + b"\n")
+    served.handle(Stalled(server))  # type: ignore[arg-type]
+    assert docker.calls[-3][:3] == ["stop", "-t", "10"]
+    assert sorted(served.free) == [0, 1]
+    client.close()
+
+
+def test_sends_have_a_time_limit(docker: Docker, tmp_path: Path) -> None:
+    docker.held = False
+    timeouts: list[float | None] = []
+    server, client = socket.socketpair()
+    docker.on_run = lambda args: timeouts.append(server.gettimeout())
+    client.sendall(json.dumps(request()).encode() + b"\n")
+    serving(tmp_path).handle(server)
+    assert timeouts == [launcher.SEND_SECONDS]
+    client.close()
+
+
+def test_a_request_that_takes_too_long_to_arrive_is_refused(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(launcher, "READ_SECONDS", 0.05)
+    (reply,) = Client(serving(tmp_path), b'{"kind": ').rest()
+    assert "refused" in reply and docker.calls == []
 
 
 def test_a_request_line_over_the_limit_is_refused(docker: Docker, tmp_path: Path) -> None:
@@ -404,7 +591,32 @@ def test_start_clears_old_jobs_and_listens_with_mode_0660(
     ]
     assert list(sessions.iterdir()) == []
     assert listener.family == 1 and listener.bound == [str(path)] and listener.listening
+    assert listener.umask == 0o117
     assert path.read_text() == "" and stat.S_IMODE(path.stat().st_mode) == 0o660
+
+
+@pytest.mark.parametrize("failing", ["ps", "rm"])
+def test_start_fails_when_docker_cannot_clean_up(
+    failing: str, docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker.errors[failing] = b"Cannot connect to the Docker daemon"
+    monkeypatch.setattr(launcher, "socket", types.SimpleNamespace(socket=Listener, AF_UNIX=1))
+    with pytest.raises(launcher.DockerError, match="Cannot connect"):
+        launcher.Launcher(repo(), WORK, tmp_path).start(str(tmp_path / "launcher.sock"))
+    assert not (tmp_path / "launcher.sock").exists()
+
+
+def test_sigterm_removes_jobs_then_announcements_then_exits(docker: Docker, tmp_path: Path) -> None:
+    (tmp_path / "10.89.1.11").write_text("job")
+    seen: list[list[Path]] = []
+    docker.on_call = lambda args: seen.append(list(tmp_path.iterdir()))
+    with pytest.raises(SystemExit):
+        serving(tmp_path).terminate(signal.SIGTERM, None)
+    assert docker.calls == [
+        ["ps", "--all", "--quiet", "--filter", "label=container-stack.job"],
+        ["rm", "--force", "old1", "old2"],
+    ]
+    assert all(seen) and list(tmp_path.iterdir()) == []
 
 
 class Listener:
@@ -414,18 +626,57 @@ class Listener:
         self.family, self.waiting = family, waiting or []
         self.bound: list[str] = []
         self.listening = False
+        self.accepts = 0
+        self.umask = -1
 
     def bind(self, path: str) -> None:
         self.bound.append(path)
+        self.umask = os.umask(0o022)
+        os.umask(self.umask)
         Path(path).touch(mode=0o777)
 
     def listen(self) -> None:
         self.listening = True
 
     def accept(self) -> tuple[socket.socket, str]:
+        self.accepts += 1
         if not self.waiting:
             raise OSError("no more connections")
         return self.waiting.pop(0), ""
+
+
+def test_at_most_16_connections_are_open(docker: Docker, tmp_path: Path) -> None:
+    served = serving(tmp_path)
+    for _ in range(16):
+        assert served.open.acquire(blocking=False)
+    assert not served.open.acquire(blocking=False)
+    listener = Listener(1)
+    errors: list[OSError] = []
+
+    def serve() -> None:
+        try:
+            served.serve(listener)  # type: ignore[arg-type]
+        except OSError as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    time.sleep(0.05)
+    assert listener.accepts == 0
+    served.open.release()
+    thread.join(5)
+    assert listener.accepts == 1
+
+
+def test_a_finished_connection_frees_its_place(docker: Docker, tmp_path: Path) -> None:
+    served, (client, server) = serving(tmp_path), socket.socketpair()
+    with pytest.raises(OSError, match="no more connections"):
+        served.serve(Listener(1, [server]))  # type: ignore[arg-type]
+    client.sendall(b"[]\n")
+    assert "refused" in json.loads(client.makefile("rb").readline())
+    for _ in range(16):
+        assert served.open.acquire(timeout=1)
+    client.close()
 
 
 def test_each_connection_is_served_on_its_own_thread(docker: Docker, tmp_path: Path) -> None:
@@ -459,3 +710,35 @@ def test_main_reads_jobs_toml_by_default_and_names_a_missing_image_setting(
     monkeypatch.chdir(ROOT)
     assert launcher.main([]) == 2
     assert "SESSION_IMAGE" in capsys.readouterr().err
+
+
+def ready(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name, value in {**SETTINGS, "WORK_ROOT": WORK, "SESSIONS_DIR": str(tmp_path)}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LAUNCHER_SOCKET", str(tmp_path / "launcher.sock"))
+    monkeypatch.setenv("JOBS_FILE", str(ROOT / "jobs.toml"))
+
+
+def test_main_fails_when_docker_cannot_be_reached(
+    docker: Docker,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ready(monkeypatch, tmp_path)
+    docker.errors["ps"] = b"Cannot connect to the Docker daemon"
+    assert launcher.main([]) == 1
+    assert "Cannot connect" in capsys.readouterr().err
+
+
+def test_main_stops_on_sigterm(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready(monkeypatch, tmp_path)
+    handlers: list[Any] = []
+    monkeypatch.setattr(launcher.Launcher, "start", lambda self, path: None)
+    monkeypatch.setattr(launcher.Launcher, "serve", lambda self, listener: None)
+    monkeypatch.setattr(signal, "signal", lambda number, handler: handlers.append(handler))
+    assert launcher.main([]) == 0
+    (handler,) = handlers
+    assert handler.__func__ is launcher.Launcher.terminate
