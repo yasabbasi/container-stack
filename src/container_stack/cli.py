@@ -8,9 +8,14 @@ import container_stack
 
 
 def parts() -> list[str]:
-    """The modules that can be run, by the names used on the command line."""
+    """The modules that define main, by the names used on the command line."""
     names = (module.name for module in pkgutil.iter_modules(container_stack.__path__))
-    return sorted(name.replace("_", "-") for name in names if name != "cli")
+    runnable = (
+        name
+        for name in names
+        if name != "cli" and hasattr(importlib.import_module(f"container_stack.{name}"), "main")
+    )
+    return sorted(name.replace("_", "-") for name in runnable)
 
 
 def main(argv: list[str] | None = None) -> int:
