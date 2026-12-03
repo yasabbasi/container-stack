@@ -40,6 +40,7 @@ command = ["probe"]
 """
 TWIN = '[[slots]]\nsession = {{ network = "{net}", address = "{ip}" }}\n\n[kinds.session]'
 INTERNAL = {"Internal": True, "Containers": {"a1": {"Name": "model-proxy"}}}
+PS = ["ps", "--all", "--filter", "label=container-stack.job", "--format", "{{.Names}}"]
 
 
 class Process:
@@ -107,6 +108,7 @@ class Docker:
         self.lives = 0
         self.errors: dict[str, bytes] = {}
         self.hung: set[str] = set()
+        self.others: list[str] = []
 
     def __call__(self, args: list[str]) -> Process:
         self.calls.append(args)
@@ -118,11 +120,15 @@ class Docker:
             return Process(err=self.errors[args[0]], code=1)
         if args[:2] == ["network", "inspect"]:
             return Process(json.dumps(self.network).encode())
+        if args == PS:
+            self.lives -= 1
+            names = [other.format(name=self.name()) for other in self.others]
+            names += [self.name()] * (self.lives >= 0)
+            return Process("".join(f"{name}\n" for name in names).encode())
         if args[0] == "ps" and args[-1].startswith("label="):
             return Process(b"old1\nold2\n")
-        if args[0] == "ps":
-            self.lives -= 1
-            return Process(b"abc123\n" if self.lives >= 0 else b"")
+        if args == ["rm", "--force", "old1", "old2"]:
+            self.run.end(137)
         if args[0] == "run":
             if self.on_run:
                 self.on_run(args)
@@ -456,14 +462,10 @@ def test_closing_the_connection_stops_and_removes_the_container(
     client.sock.close()
     client.thread.join(5)
     name = docker.name()
-    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], ps(name)]
+    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], PS]
     assert docker.run.returncode == -9
     assert sorted(served.free) == [0, 1]
     assert list(tmp_path.iterdir()) == []
-
-
-def ps(name: str) -> list[str]:
-    return ["ps", "--all", "--quiet", "--filter", f"name=^{name}$"]
 
 
 def test_a_client_gone_before_the_container_exists_still_ends_the_job(
@@ -476,7 +478,7 @@ def test_a_client_gone_before_the_container_exists_still_ends_the_job(
     assert docker.started.wait(5)
     assert not any("exit" in line for line in client.rest())
     name = docker.name()
-    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], ps(name)]
+    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], PS]
     assert docker.run.returncode == -9
     assert sorted(served.free) == [0, 1] and list(tmp_path.iterdir()) == []
 
@@ -491,19 +493,74 @@ def test_a_container_that_outlives_docker_run_is_removed_before_the_exit(
     replies = send(served, request()).rest()
     name = docker.name()
     stop, rm = ["stop", "-t", "10", name], ["rm", "--force", name]
-    assert docker.calls[2:] == [rm, ps(name), stop, rm, ps(name), stop, rm, ps(name)]
+    assert docker.calls[2:] == [rm, PS, stop, rm, PS, stop, rm, PS]
     assert all(seen[2:]) and replies[-1] == {"exit": 0}
     assert sorted(served.free) == [0, 1] and list(tmp_path.iterdir()) == []
 
 
-def test_a_failed_stop_or_rm_is_reported_and_retried(
-    docker: Docker, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_a_failed_stop_or_rm_is_reported_once_and_retried_a_second_later(
+    docker: Docker,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(launcher, "RETRY", 1.0)
+    monkeypatch.setattr(
+        launcher, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=slept.append)
+    )
     docker.held, docker.lives = False, 1
     docker.errors["rm"] = b"Error: removal already in progress"
     send(serving(tmp_path), request()).rest()
     assert [call[0] for call in docker.calls[2:]] == ["rm", "ps", "stop", "rm", "ps"]
-    assert "removal already in progress" in capsys.readouterr().err
+    assert capsys.readouterr().err.count("removal already in progress") == 1
+    assert slept == [1.0]
+
+
+def test_only_a_container_listed_by_its_exact_name_is_still_there(
+    docker: Docker, tmp_path: Path
+) -> None:
+    docker.held, docker.others = False, ["{name}0", "old-{name}", "{name} "]
+    replies = send(serving(tmp_path), request()).rest()
+    assert docker.calls[2:] == [["rm", "--force", docker.name()], PS]
+    assert replies[-1] == {"exit": 0}
+
+
+def test_the_slot_and_announcement_are_freed_before_the_exit_is_sent(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, seen = serving(tmp_path), []
+    send_line = launcher.Reply.send
+
+    def record(self: launcher.Reply, message: dict[str, Any]) -> None:
+        if "exit" in message:
+            seen.append((sorted(served.free), list(tmp_path.iterdir())))
+        send_line(self, message)
+
+    monkeypatch.setattr(launcher.Reply, "send", record)
+    docker.held = False
+    assert send(served, request()).rest()[-1] == {"exit": 0}
+    assert seen == [([0, 1], [])]
+
+
+class Unstartable(threading.Thread):
+    """A thread the system has no room to start."""
+
+    def start(self) -> None:
+        raise RuntimeError("can't start new thread")
+
+
+def test_a_pump_that_fails_to_start_still_stops_and_removes_the_container(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker.on_run = lambda args: monkeypatch.setattr(threading, "Thread", Unstartable)
+    served = serving(tmp_path)
+    (reply,) = send(served, request()).rest()
+    name = docker.name()
+    assert "refused" in reply
+    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], PS]
+    assert docker.run.returncode == -9
+    assert sorted(served.free) == [0, 1] and list(tmp_path.iterdir()) == []
 
 
 def test_a_job_past_its_time_is_stopped_and_reports_124(docker: Docker, tmp_path: Path) -> None:
@@ -513,7 +570,7 @@ def test_a_job_past_its_time_is_stopped_and_reports_124(docker: Docker, tmp_path
     replies = send(served, request()).rest()
     name = docker.name()
     assert replies[-1] == {"exit": 124}
-    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], ps(name)]
+    assert docker.calls[-3:] == [["stop", "-t", "10", name], ["rm", "--force", name], PS]
 
 
 class Stalled:
@@ -617,6 +674,35 @@ def test_sigterm_removes_jobs_then_announcements_then_exits(docker: Docker, tmp_
         ["rm", "--force", "old1", "old2"],
     ]
     assert all(seen) and list(tmp_path.iterdir()) == []
+
+
+def test_sigterm_ends_running_jobs_without_an_exit_and_waits_for_their_slots(
+    docker: Docker, tmp_path: Path
+) -> None:
+    served = serving(tmp_path)
+    client = send(served, request())
+    assert docker.started.wait(5)
+    with pytest.raises(SystemExit):
+        served.terminate(signal.SIGTERM, None)
+    assert sorted(served.free) == [0, 1]
+    assert not any("exit" in line for line in client.rest())
+
+
+def test_a_request_during_sigterm_is_refused(docker: Docker, tmp_path: Path) -> None:
+    served = serving(tmp_path)
+    served.stopping.set()
+    (reply,) = send(served, request()).rest()
+    assert "stopping" in reply["refused"] and docker.calls == []
+
+
+def test_a_sigterm_while_a_job_is_prepared_keeps_it_from_starting(
+    docker: Docker, tmp_path: Path
+) -> None:
+    served = serving(tmp_path)
+    docker.on_call = lambda args: served.stopping.set()
+    assert send(served, request()).rest() == [{"refused": "the launcher is stopping"}]
+    assert [call[0] for call in docker.calls] == ["network"]
+    assert sorted(served.free) == [0, 1] and list(tmp_path.iterdir()) == []
 
 
 class Listener:

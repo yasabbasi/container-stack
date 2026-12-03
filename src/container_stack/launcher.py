@@ -208,21 +208,28 @@ def network_refusal(network: str, peer: str) -> str | None:
 
 
 def remove(name: str, stopping: bool) -> None:
-    """Stop and remove a container until docker ps no longer lists it."""
-    listed = b"unknown"
-    while listed:
+    """Stop and remove a container until docker ps no longer lists its exact name."""
+    listing = ["ps", "--all", "--filter", f"label={LABEL}", "--format", "{{.Names}}"]
+    logged = False
+    while True:
+        failures = []
         for args in [["stop", "-t", "10", name]] * stopping + [["rm", "--force", name]]:
             try:
                 ask(args)
             except DockerError as error:
-                print(f"launcher: {error}", file=sys.stderr)
+                failures.append(error)
         try:
-            listed = ask(["ps", "--all", "--quiet", "--filter", f"name=^{name}$"]).strip()
+            listed = name in ask(listing).decode(errors="replace").splitlines()
         except DockerError as error:
-            print(f"launcher: {error}", file=sys.stderr)
+            failures.append(error)
+            listed = True
+        if failures and not logged:
+            print(f"launcher: {failures[0]}", file=sys.stderr)
+            logged = True
+        if not listed:
+            return
         stopping = True
-        if listed:
-            time.sleep(RETRY)
+        time.sleep(RETRY)
 
 
 class Reply:
@@ -270,16 +277,16 @@ def watch(reply: Reply, process: subprocess.Popen[bytes], seconds: float) -> str
     return "exit"
 
 
-def stream(reply: Reply, process: subprocess.Popen[bytes], name: str, seconds: float) -> None:
+def stream(reply: Reply, process: subprocess.Popen[bytes], name: str, seconds: float) -> int | None:
     assert process.stdout and process.stderr
     pumps = [
         threading.Thread(target=pump, args=(reply, output, label))
         for output, label in ((process.stdout, "stdout"), (process.stderr, "stderr"))
     ]
-    for thread in pumps:
-        thread.start()
     ended = "closed"
     try:
+        for thread in pumps:
+            thread.start()
         ended = watch(reply, process, seconds)
     finally:
         if process.poll() is None:
@@ -287,9 +294,11 @@ def stream(reply: Reply, process: subprocess.Popen[bytes], name: str, seconds: f
         code = process.wait()
         remove(name, ended != "exit")
         for thread in pumps:
-            thread.join()
-    if ended != "closed":
-        reply.send({"exit": 124 if ended == "timeout" else code})
+            if thread.ident is not None:
+                thread.join()
+    if ended == "closed":
+        return None
+    return 124 if ended == "timeout" else code
 
 
 class Launcher:
@@ -300,6 +309,7 @@ class Launcher:
         self.free = list(range(len(table.slots)))
         self.lock = threading.Lock()
         self.open = threading.BoundedSemaphore(CONNECTIONS)
+        self.stopping = threading.Event()
 
     def clear(self) -> None:
         """Remove every labelled container, then every announcement."""
@@ -323,9 +333,14 @@ class Launcher:
         return listener
 
     def terminate(self, signum: int, frame: FrameType | None) -> None:
-        """Remove every job and announcement, then exit."""
-        self.clear()
-        raise SystemExit(0)
+        """Refuse new jobs and remove every job and announcement until every slot is free."""
+        self.stopping.set()
+        while True:
+            self.clear()
+            with self.lock:
+                if len(self.free) == len(self.table.slots):
+                    raise SystemExit(0)
+            time.sleep(RETRY)
 
     def serve(self, listener: socket.socket) -> None:
         """Serve each connection on a thread of its own, CONNECTIONS at most at once."""
@@ -379,16 +394,23 @@ class Launcher:
         if isinstance(job, str):
             return job
         with self.lock:
+            if self.stopping.is_set():
+                return "the launcher is stopping"
             slot = self.free.pop(0) if self.free else None
         if slot is None:
             return "every slot is taken"
         try:
-            return self.run(reply, job, slot)
+            outcome = self.run(reply, job, slot)
         finally:
             with self.lock:
                 self.free.append(slot)
+        if isinstance(outcome, str):
+            return outcome
+        if outcome is not None and not self.stopping.is_set():
+            reply.send({"exit": outcome})
+        return None
 
-    def run(self, reply: Reply, job: Job, slot: int) -> str | None:
+    def run(self, reply: Reply, job: Job, slot: int) -> str | int | None:
         net = self.table.slots[slot][job.kind.net]
         if refusal := network_refusal(net["network"], self.table.peers[job.kind.net]):
             return refusal
@@ -399,12 +421,13 @@ class Launcher:
                 temporary = self.sessions / f".{name}"
                 temporary.write_text(name)
                 os.replace(temporary, announced)
+            if self.stopping.is_set():
+                return "the launcher is stopping"
             process = docker(command(job, self.table.slots[slot], name)[1:])
-            stream(reply, process, name, job.kind.seconds)
+            return stream(reply, process, name, job.kind.seconds)
         finally:
             if announced:
                 announced.unlink(missing_ok=True)
-        return None
 
 
 def main(argv: list[str]) -> int:
