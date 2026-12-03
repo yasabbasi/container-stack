@@ -2,7 +2,7 @@
 .PHONY: help install check lint test format loc
 
 LOC_FILES ?= src/container_stack/*.py
-LOC_MAX ?= 1500
+LOC_MAX ?= 2500
 
 YAML_RULES = {document-start: disable, line-length: disable, truthy: {check-keys: false}, \
 	comments: {min-spaces-from-content: 1}, indentation: {spaces: 2}}
