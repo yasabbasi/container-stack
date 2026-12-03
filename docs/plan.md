@@ -98,8 +98,9 @@ flowchart LR
 
 `container-stack` follows section 1 of the rebuild plan: the same layout, the same six make
 targets, MIT, `gate`, `readiness` and `close-out` installed by `make init`. Its own targets
-are `up`, `down`, `verify` and `loc`. `src/` gets a cap of 1,500 lines. The repo is private
-while it holds only this plan, and becomes public with the first milestone of phase 1.
+are `up`, `down`, `verify` and `loc`. `src/` gets a cap of 2,500 lines (1,500 until
+2026-12-02). The repo is private while it holds only this plan, and becomes public with the
+first milestone of phase 1.
 
 Images are built by a workflow in `container-stack` from version tags, pushed to
 `ghcr.io`, and named in `compose.yaml` by digest. The pipeline and tools images are built
