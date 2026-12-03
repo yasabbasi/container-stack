@@ -6,10 +6,11 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from container_stack.models import MILLION, Table, TableError, cost
+from container_stack.models import MILLION, Model, Table, TableError, cost
 
 KEPT = ("anthropic-version", "anthropic-beta", "content-type", "user-agent", "x-app")
 LINE_MAX = 1_000_000
+PLAIN_MAX = 16_000_000
 Headers = Iterable[tuple[str, str]]
 
 
@@ -57,21 +58,24 @@ def decode(body: bytes) -> dict[str, Any] | Refusal:
     return data
 
 
-def sources(data: dict[str, Any]) -> Iterable[Any]:
-    messages = data.get("messages")
-    lists = [data.get("system")]
-    lists += [message.get("content") for message in messages or [] if isinstance(message, dict)]
-    while lists:
-        blocks = lists.pop()
-        for block in blocks if isinstance(blocks, list) else []:
-            if not isinstance(block, dict):
-                continue
-            lists.append(block.get("content"))
-            if "source" in block:
-                source = block["source"]
-                yield source.get("type") if isinstance(source, dict) else None
-                if isinstance(source, dict):
-                    lists.append(source.get("content"))
+def content_rules(data: dict[str, Any], row: Model) -> Refusal | None:
+    found = [data.get("system"), data.get("messages")]
+    while found:
+        value = found.pop()
+        if isinstance(value, list):
+            found += value
+        if not isinstance(value, dict):
+            continue
+        if "file_id" in value:
+            return Refusal(403, "key 'file_id' is not allowed")
+        if "source" in value:
+            source = value["source"]
+            kind = source.get("type") if isinstance(source, dict) else None
+            if kind not in row.source_types:
+                return Refusal(403, f"source type {shown(kind)} is not allowed")
+        tool_use = value.get("type") == "tool_use"
+        found += [item for key, item in value.items() if not (tool_use and key == "input")]
+    return None
 
 
 def body_rules(
@@ -91,16 +95,15 @@ def body_rules(
             for beta in value.split(","):
                 if beta.strip() not in row.betas:
                     return Refusal(400, f"anthropic-beta {shown(beta.strip())} is not allowed")
-    tools = data.get("tools", [])
-    for tool in tools if isinstance(tools, list) else [tools]:
+    for key, kind in (("messages", list), ("tools", list), ("stream", bool)):
+        if key in data and not isinstance(data[key], kind):
+            return Refusal(400, f"{key} must be a {kind.__name__}")
+    for tool in data.get("tools", []):
         if not isinstance(tool, dict):
             return Refusal(403, f"tool {shown(tool)} is not an object")
         if tool.get("type", "custom") not in row.tool_types:
             return Refusal(403, f"tool type {shown(tool.get('type'))} is not allowed")
-    for kind in sources(data):
-        if kind not in row.source_types:
-            return Refusal(403, f"source type {shown(kind)} is not allowed")
-    return None
+    return content_rules(data, row)
 
 
 def check(
@@ -124,16 +127,19 @@ def check(
     if isinstance(data, Refusal):
         return data
     priced = path not in table.model.unpriced
-    refusal = body_rules(data, priced, headers, table)
+    try:
+        refusal = body_rules(data, priced, headers, table)
+        written = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+    except Exception:
+        return Refusal(400, "body could not be checked")
     if refusal:
         return refusal
     stream = data.get("stream") is True
-    written = json.dumps(data, separators=(",", ":")).encode()
     return Allowed(path, priced, stream, data["max_tokens"] if priced else None, written)
 
 
 def outgoing(headers: Headers, token: str, host: str, length: int) -> list[tuple[str, str]]:
-    """The headers to send upstream for one call."""
+    """The headers to send upstream for one call; ValueError if a kept value is unsafe."""
     own = [
         ("Host", host),
         ("Authorization", f"Bearer {token}"),
@@ -141,7 +147,22 @@ def outgoing(headers: Headers, token: str, host: str, length: int) -> list[tuple
         ("Accept-Encoding", "identity"),
         ("Connection", "close"),
     ]
-    return own + [(name, value) for name, value in headers if name.lower() in KEPT]
+    kept = [(name, value) for name, value in headers if name.lower() in KEPT]
+    for name, value in kept:
+        if any(char < " " or char == "\x7f" for char in value):
+            raise ValueError(f"header {name} holds a control character")
+    return own + kept
+
+
+def merged(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    result = dict(old)
+    for key, value in new.items():
+        if value is None and key in result:
+            continue
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            value = merged(result[key], value)
+        result[key] = value
+    return result
 
 
 def parsed(line: bytes) -> Any:
@@ -160,18 +181,21 @@ class Meter:
         self.plain: bool | None = None
         self.found: dict[str, Any] | None = None
         self.model: Any = None
+        self.complete = False
 
     def feed(self, chunk: bytes) -> None:
         """Take the next bytes of the reply, cut at any point."""
         if self.plain is None and chunk.strip():
             self.plain = chunk.lstrip().startswith(b"{")
+        if self.plain and self.dropping:
+            return
         lines = [self.buffer + chunk] if self.plain else (self.buffer + chunk).split(b"\n")
         self.buffer = lines.pop()
         for line in lines:
             if not self.dropping and line.startswith(b"data:"):
                 self.event(parsed(line[5:]))
             self.dropping = False
-        if len(self.buffer) > LINE_MAX:
+        if len(self.buffer) > (PLAIN_MAX if self.plain else LINE_MAX):
             self.buffer, self.dropping = b"", True
 
     def event(self, data: Any) -> None:
@@ -180,17 +204,13 @@ class Meter:
         if data.get("type") == "message_start" and isinstance(data.get("message"), dict):
             self.model = data["message"].get("model", self.model)
             self.merge(data["message"].get("usage"))
-        elif data.get("type") == "message_delta":
-            self.merge(data.get("usage"))
+        elif data.get("type") == "message_delta" and isinstance(data.get("usage"), dict):
+            self.merge(data["usage"])
+            self.complete = True
 
     def merge(self, usage: Any) -> None:
-        if not isinstance(usage, dict):
-            return
-        found = self.found if self.found is not None else {}
-        for key, value in usage.items():
-            if value is not None or not isinstance(found.get(key), int):
-                found[key] = value
-        self.found = found
+        if isinstance(usage, dict):
+            self.found = merged(self.found or {}, usage)
 
     def usage(self) -> dict[str, Any] | None:
         """The usage mapping read so far, or None."""
@@ -209,9 +229,10 @@ def charge(table: Table, meter: Meter, status: int, max_tokens: int | None) -> D
     if max_tokens is None or not 200 <= status <= 299:
         return Decimal(0)
     usage = meter.usage()
-    if usage is not None:
-        try:
-            return cost(table.model, usage)
-        except TableError:
-            pass
-    return max_tokens * table.model.prices["output_tokens"] / MILLION
+    try:
+        spent = cost(table.model, usage)
+    except TableError:
+        return table.caps.session
+    if meter.plain or meter.complete:
+        return spent
+    return spent + max_tokens * table.model.prices["output_tokens"] / MILLION

@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from container_stack import cli, models
+from container_stack import models
 from container_stack.proxy_rules import Allowed, Meter, Refusal, charge, check, outgoing
 
 ROW = models.Model(
@@ -83,6 +83,10 @@ def test_an_unpriced_path_needs_no_max_tokens() -> None:
         ({"headers": [("anthropic-beta", "beta-one"), ("Anthropic-Beta", "x")]}, 400, "'x'"),
         ({"body": {**GOOD, "tools": ["t"]}}, 403, "tool"),
         ({"body": {**GOOD, "tools": [{"type": "web_fetch"}]}}, 403, "web_fetch"),
+        ({"body": {**GOOD, "tools": {}}}, 400, "tools"),
+        ({"body": {**GOOD, "messages": {}}}, 400, "messages"),
+        ({"body": {**GOOD, "stream": "yes"}}, 400, "stream"),
+        ({"body": {**GOOD, "system": [{"file_id": "f"}]}}, 403, "file_id"),
     ],
 )
 def test_a_call_is_refused(kwargs: dict[str, Any], status: int, word: str) -> None:
@@ -108,8 +112,26 @@ def test_a_source_hidden_in_a_tool_result_is_refused() -> None:
     refused(run(body), 403, "source")
 
 
+def test_a_source_under_any_key_is_refused() -> None:
+    block = {"type": "text", "citations": [{"other": {"source": {"type": "url"}}}]}
+    refused(run({**GOOD, "messages": [{"content": [block]}]}), 403, "url")
+
+
+def test_a_file_id_deep_in_a_message_is_refused() -> None:
+    block = {"type": "tool_result", "content": [{"x": [{"file_id": "f"}]}]}
+    refused(run({**GOOD, "messages": [{"content": [block]}]}), 403, "file_id")
+
+
+def test_an_error_while_checking_is_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*args: Any, **kwargs: Any) -> bytes:
+        raise RecursionError
+
+    monkeypatch.setattr(json, "dumps", broken)
+    refused(run(b'{"model": "m", "max_tokens": 5}'), 400, "body")
+
+
 def test_tool_input_and_the_tools_list_are_not_searched() -> None:
-    url = {"source": {"type": "url"}}
+    url = {"source": {"type": "url"}, "file_id": "f"}
     block = {"type": "tool_use", "input": {"content": [url]}}
     body = {**GOOD, "messages": [{"content": [block]}], "tools": [{"input_schema": url}]}
     assert isinstance(run(body), Allowed)
@@ -139,6 +161,11 @@ def test_outgoing_keeps_only_the_listed_headers() -> None:
         ("User-Agent", "u"),
         ("X-App", "a"),
     ]
+
+
+def test_outgoing_refuses_a_control_character() -> None:
+    with pytest.raises(ValueError, match="User-Agent"):
+        outgoing([("User-Agent", "u\r\nX-Other: o")], "token-one", "api.example.com", 1)
 
 
 STREAM = (
@@ -192,10 +219,34 @@ def test_charge_prices_the_usage() -> None:
     assert charge(TABLE, meter, 200, 10) == Decimal(2)
 
 
-def test_charge_without_usage_prices_max_tokens_as_output() -> None:
-    assert charge(TABLE, Meter(), 200, 500_000) == Decimal(1)
+def test_charge_without_usage_is_the_session_cap() -> None:
+    meter = Meter()
+    meter.feed(b'{"id": "x"}')
+    assert charge(TABLE, meter, 200, 10) == TABLE.caps.session
+    assert charge(TABLE, Meter(), 200, 10) == TABLE.caps.session
 
 
-def test_only_modules_with_main_are_parts() -> None:
-    assert "proxy-rules" not in cli.parts()
-    assert "models" in cli.parts()
+def test_charge_of_a_stream_without_a_delta_adds_max_tokens() -> None:
+    meter = Meter()
+    meter.feed(STREAM[: -len(DELTA)])
+    assert charge(TABLE, meter, 200, 10) == Decimal(31) / models.MILLION
+
+
+def test_charge_of_a_complete_stream_is_its_usage() -> None:
+    meter = Meter()
+    meter.feed(STREAM)
+    assert charge(TABLE, meter, 200, 10) == Decimal(23) / models.MILLION
+
+
+def test_a_long_plain_reply_is_read() -> None:
+    meter = Meter()
+    meter.feed(b'{"pad": "' + b"x" * 2_000_000)
+    meter.feed(b'", "usage": {"output_tokens": 4}}')
+    assert meter.usage() == {"output_tokens": 4}
+
+
+def test_a_null_never_replaces_a_value_and_mappings_merge() -> None:
+    meter = Meter()
+    meter.merge({"service_tier": "s", "cache_creation": {"a": 1, "b": 2}})
+    meter.merge({"service_tier": None, "cache_creation": {"b": 3, "a": None}})
+    assert meter.usage() == {"service_tier": "s", "cache_creation": {"a": 1, "b": 3}}

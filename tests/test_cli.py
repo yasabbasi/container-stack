@@ -36,3 +36,23 @@ def test_a_part_gets_the_remaining_arguments(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_the_cli_itself_is_not_a_part() -> None:
     assert "cli" not in cli.parts()
+
+
+def test_only_modules_with_main_are_parts() -> None:
+    assert "proxy-rules" not in cli.parts()
+    assert "models" in cli.parts()
+
+
+def test_parts_imports_no_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(sys.modules, "container_stack.index_proxy", raising=False)
+    cli.parts()
+    assert "container_stack.index_proxy" not in sys.modules
+
+
+def test_a_part_without_main_prints_the_usage(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(sys.modules, "container_stack.demo_part", types.ModuleType("demo"))
+    monkeypatch.setattr(cli, "parts", lambda: ["demo-part"])
+    assert cli.main(["demo-part"]) == 2
+    assert capsys.readouterr().err.startswith("usage: container-stack <")
